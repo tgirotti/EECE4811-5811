@@ -1,132 +1,177 @@
-// OS HW6
-
-#include <array>
-#include <cstddef>
-#include <exception>
-#include <fstream>
-#include <iostream>
-#include <stdexcept>
-#include <string>
-#include <vector>
-
-#include "performance_tests.hpp"
 #include "raid.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <iostream>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace {
+
+constexpr std::size_t BLOCK_SIZE = 4 * 1024;
+
+class TestDirectory {
+ public:
+	TestDirectory()
+		: path_{(std::filesystem::temp_directory_path() / "raid-test-XXXXXX").string()} {
+		if (::mkdtemp(path_.data()) == nullptr) {
+			throw std::system_error{errno, std::generic_category(), "Cannot create test directory"};
+		}
+	}
+
+	TestDirectory(const TestDirectory&) = delete;
+	TestDirectory& operator=(const TestDirectory&) = delete;
+
+	~TestDirectory() {
+		std::error_code ignored;
+		std::filesystem::remove_all(path_, ignored);
+	}
+
+	std::vector<std::string> disk_files() const {
+		std::vector<std::string> files;
+		files.reserve(NUM_DISKS);
+		for (std::size_t disk = 0; disk < NUM_DISKS; ++disk) {
+			files.push_back((std::filesystem::path{path_} / ("disk-" + std::to_string(disk))).string());
+		}
+		return files;
+	}
+
+ private:
+	std::string path_;
+};
+
+bool has_parity(RaidLevel level) {
+	return level == RaidLevel::RAID4 || level == RaidLevel::RAID5;
+}
+
+void check_parity(RaidArray& raid, std::uint64_t block, std::span<const std::byte> expected) {
+	const auto parity = raid.getParityBlock(block);
+	const auto raw_block = parity.m_blockOffset * NUM_DISKS + parity.m_disk;
+	const auto actual = raid.readRaw(raw_block);
+	if (!std::ranges::equal(std::as_bytes(std::span{actual}), expected)) {
+		throw std::runtime_error{"Parity mismatch at stripe " + std::to_string(parity.m_blockOffset)};
+	}
+}
+
+std::array<std::byte, BLOCK_SIZE> random_block(std::mt19937& generator) {
+	static_assert(BLOCK_SIZE % sizeof(std::uint32_t) == 0);
+	std::array<std::byte, BLOCK_SIZE> data;
+	for (std::size_t offset = 0; offset < data.size(); offset += sizeof(std::uint32_t)) {
+		const auto word = static_cast<std::uint32_t>(generator());
+		std::memcpy(data.data() + offset, &word, sizeof(word));
+	}
+	return data;
+}
+
+void check_random_volume(RaidLevel level, std::uint64_t volume_mib) {
+	constexpr std::uint64_t blocks_per_mib = (1024 * 1024) / BLOCK_SIZE;
+	constexpr std::uint64_t data_blocks_per_stripe = NUM_DISKS - 1;
+	const TestDirectory directory;
+	RaidArray raid{level, directory.disk_files(), BLOCK_SIZE};
+	const auto capacity_blocks = raid.effectiveCapacity() / BLOCK_SIZE;
+	std::mt19937 generator{2026};
+	const bool verify_parity = has_parity(level);
+
+	std::cout << "  Testing " << volume_mib << " MiB of random data\n";
+	for (auto remaining = volume_mib * blocks_per_mib; remaining > 0;) {
+		// RAID1 has only 100 MiB of capacity. Check each pass before overwriting it.
+		const auto block_count = std::min(remaining, capacity_blocks);
+		std::cout << "    Writing " << block_count << " blocks from LBA 0\n";
+		auto replay = generator;
+		for (std::uint64_t block = 0; block < block_count; ++block) {
+			raid.write(block, random_block(generator));
+		}
+
+		std::cout << "    Checking readback" << (verify_parity ? " and stripe parity\n" : "\n");
+		std::array<std::byte, BLOCK_SIZE> expected_parity{};
+		for (std::uint64_t block = 0; block < block_count; ++block) {
+			const auto expected = random_block(replay);
+			const auto actual = raid.read(block);
+			if (!std::ranges::equal(std::as_bytes(std::span{actual}), expected)) {
+				throw std::runtime_error{"Random data mismatch at LBA " + std::to_string(block)};
+			}
+
+			if (verify_parity) {
+				// XOR the original payloads, not the data returned by the array.
+				for (std::size_t i = 0; i < BLOCK_SIZE; ++i) {
+					expected_parity[i] ^= expected[i];
+				}
+				if ((block + 1) % data_blocks_per_stripe == 0 || block + 1 == block_count) {
+					check_parity(raid, block, expected_parity);
+					expected_parity.fill(std::byte{0});
+				}
+			}
+		}
+		remaining -= block_count;
+	}
+}
+
+void run_tests(RaidLevel level) {
+	std::cout << "Testing RAID" << static_cast<int>(level) << ": initializing fresh disks\n";
+	const TestDirectory directory;
+	RaidArray raid{level, directory.disk_files(), BLOCK_SIZE};
+	const auto first_invalid_block = raid.effectiveCapacity() / BLOCK_SIZE;
+
+	std::array<char, BLOCK_SIZE> expected{};
+	for (std::size_t i = 0; i < expected.size(); ++i) {
+		expected[i] = static_cast<char>('A' + i % 26);
+	}
+	const auto bytes = std::as_bytes(std::span{expected});
+
+	std::cout << "  Checking that a write to the first out-of-bounds block ("
+			  << first_invalid_block << ") is rejected\n";
+	bool rejected = false;
+	try {
+		raid.write(first_invalid_block, bytes);
+	} catch (const std::out_of_range&) {
+		rejected = true;
+	}
+	if (!rejected) {
+		throw std::runtime_error{"Write to the first out-of-bounds block did not throw"};
+	}
+
+	const auto last_valid_block = first_invalid_block - 1;
+	std::cout << "  Writing and reading back " << BLOCK_SIZE << " bytes at the last valid block ("
+			  << last_valid_block << ")\n";
+	raid.write(last_valid_block, bytes);
+	if (!std::ranges::equal(raid.read(last_valid_block), expected)) {
+		throw std::runtime_error{"Readback did not match the block written"};
+	}
+
+	if (has_parity(level)) {
+		std::cout << "  Checking that the write updated the stripe's parity block\n";
+		check_parity(raid, last_valid_block, bytes);
+	}
+
+	for (const auto volume_mib : std::array<std::uint64_t, 3>{25, 50, 100}) {
+		check_random_volume(level, volume_mib);
+	}
+}
+
+}  // namespace
+
 int main() {
-    const auto require = [](bool passed, const char* message) {
-        if (!passed) {
-            throw std::runtime_error{message};
-        }
-    };
-    const auto requireOutOfRange = [](auto operation, const char* message) {
-        try {
-            operation();
-        } catch (const std::out_of_range&) {
-            return;
-        }
-        throw std::runtime_error{message};
-    };
-
-    try {
-        std::vector<std::string> filenames;
-        for (std::size_t i = 0; i < NUM_DISKS; ++i) {
-            filenames.push_back("test" + std::to_string(i) + ".dat");
-        }
-
-        RaidArray raid{RaidLevel::RAID0, filenames};
-
-        raid.write(0, 'A');
-        raid.write(1, 'B');
-        raid.write(NUM_DISKS, 'C');
-
-        require(raid.read(0) == std::vector<char>(BLOCK_SIZE, 'A'), "Read back block 0");
-        require(raid.read(1) == std::vector<char>(BLOCK_SIZE, 'B'), "Read back block 1");
-        require(raid.read(NUM_DISKS) == std::vector<char>(BLOCK_SIZE, 'C'),
-                "Read back the first block of the second stripe");
-
-        raid.write(0, 'D');
-        require(raid.read(0) == std::vector<char>(BLOCK_SIZE, 'D'), "Overwrite block 0");
-        require(raid.read(NUM_DISKS) == std::vector<char>(BLOCK_SIZE, 'C'),
-                "Overwriting block 0 leaves the next block on that disk intact");
-
-        std::array<std::byte, BLOCK_SIZE> data{};
-        data.back() = std::byte{0x7f};
-        raid.write(NUM_DISKS + 1, data);
-
-        std::vector<char> expected(BLOCK_SIZE, '\0');
-        expected.back() = '\x7f';
-        require(raid.read(NUM_DISKS + 1) == expected, "The span overload preserves zero bytes");
-
-        constexpr auto firstInvalidRawLba = (DISK_SIZE / BLOCK_SIZE) * NUM_DISKS;
-        constexpr auto lastRawLba = firstInvalidRawLba - 1;
-        raid.write(lastRawLba, 'Z');
-        require(raid.read(lastRawLba) == std::vector<char>(BLOCK_SIZE, 'Z'),
-            "The last block fits exactly within the disk capacity");
-        requireOutOfRange([&] { raid.write(firstInvalidRawLba, 'X'); },
-                  "Reject logical write beyond capacity");
-        requireOutOfRange([&] { raid.read(firstInvalidRawLba); },
-                  "Reject logical read beyond capacity");
-        requireOutOfRange([&] { raid.writeRaw(firstInvalidRawLba, 'X'); },
-                  "Reject raw write beyond capacity");
-        requireOutOfRange([&] { raid.readRaw(firstInvalidRawLba); },
-                  "Reject raw read beyond capacity");
-
-        std::cout << "All RAID0 tests passed.\n";
-
-        std::vector<std::string> raid5Filenames;
-        for (const auto& filename : filenames) {
-            raid5Filenames.push_back("raid5-" + filename);
-        }
-
-        {
-            RaidArray raid5{RaidLevel::RAID5, raid5Filenames};
-            constexpr auto firstInvalidRaid5Lba = (DISK_SIZE / BLOCK_SIZE) * (NUM_DISKS - 1);
-            requireOutOfRange([&] { raid5.write(firstInvalidRaid5Lba, 'X'); },
-                              "Reject RAID5 write beyond data capacity");
-            requireOutOfRange([&] { raid5.read(firstInvalidRaid5Lba); },
-                              "Reject RAID5 read beyond data capacity");
-
-            raid5.writeRaw(4, 'P');   // Stripe 0 parity: disk 4.
-            raid5.writeRaw(5, 'A');   // Stripe 1 data: disk 0.
-            raid5.writeRaw(11, 'B');  // Stripe 2 data: disk 1.
-            raid5.writeRaw(12, 'Q');  // Stripe 2 parity: disk 2.
-
-            require(raid5.readRaw(4) == std::vector<char>(BLOCK_SIZE, 'P'), "Read raw parity LBA 4");
-            require(raid5.readRaw(5) == std::vector<char>(BLOCK_SIZE, 'A'), "Read raw data LBA 5");
-            require(raid5.readRaw(11) == std::vector<char>(BLOCK_SIZE, 'B'), "Read raw data LBA 11");
-            require(raid5.readRaw(12) == std::vector<char>(BLOCK_SIZE, 'Q'), "Read raw parity LBA 12");
-
-            // Stripe 3 has parity on disk 1. Logical LBAs 12 and 13 use disks 0 and 2.
-            raid5.write(12, 'A');
-            raid5.write(13, 'B');
-            require(raid5.read(13) == std::vector<char>(BLOCK_SIZE, 'B'), "Logical read skips parity");
-            require(raid5.readRaw(17) == std::vector<char>(BLOCK_SIZE, 'B'),
-                "Logical write skips the parity slot");
-            require(raid5.readRaw(16) == std::vector<char>(BLOCK_SIZE, static_cast<char>('A' ^ 'B')),
-                "Parity equals the XOR of both data blocks");
-
-            raid5.write(13, 'C');
-            require(raid5.readRaw(16) == std::vector<char>(BLOCK_SIZE, static_cast<char>('A' ^ 'C')),
-                "Overwriting a data block updates parity");
-        }
-
-        const auto checkDisk = [&](std::size_t disk, std::streamoff blockOffset, char value) {
-            std::ifstream file{raid5Filenames[disk], std::ios::binary};
-            std::vector<char> block(BLOCK_SIZE);
-            require(static_cast<bool>(file.seekg(blockOffset * static_cast<std::streamoff>(BLOCK_SIZE)) &&
-                                      file.read(block.data(), static_cast<std::streamsize>(block.size()))),
-                    "Read physical RAID5 block");
-            require(block == std::vector<char>(BLOCK_SIZE, value), "Check physical RAID5 block");
-        };
-        checkDisk(4, 0, 'P');
-        checkDisk(0, 1, 'A');
-        checkDisk(1, 2, 'B');
-        checkDisk(2, 2, 'Q');
-        std::cout << "All RAID5 tests passed.\n";
-        runPerformanceTests(std::cout);
-        return 0;
-    } catch (const std::exception& error) {
-        std::cerr << "FAIL: " << error.what() << '\n';
-        return 1;
-    }
+	constexpr std::array levels{RaidLevel::RAID0, RaidLevel::RAID1, RaidLevel::RAID4, RaidLevel::RAID5};
+	bool failed = false;
+	for (const auto level : levels) {
+		try {
+			run_tests(level);
+			std::cout << "PASS: RAID" << static_cast<int>(level) << '\n';
+		} catch (const std::exception& error) {
+			std::cerr << "FAIL: RAID" << static_cast<int>(level) << ": " << error.what() << '\n';
+			failed = true;
+		}
+	}
+	return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -1,16 +1,21 @@
-#include "performance_tests.hpp"
-
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
-#include <exception>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <numeric>
-#include <ostream>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -18,252 +23,251 @@
 
 namespace {
 
+constexpr std::size_t MIB = 1024 * 1024;
+constexpr std::uint32_t REPETITIONS = 3;
 using Clock = std::chrono::steady_clock;
 
-struct Workload {
-    const char* name;
-    std::size_t readPercent;
-    bool sequential;
+enum class Workload {
+    RandomRead,
+    RandomWrite,
+    SequentialRead,
+    SequentialWrite,
 };
 
-struct Operation {
-    std::uint64_t block;
-    bool read;
-    char value;
-};
+std::string_view workload_name(Workload workload) {
+    switch (workload) {
+        case Workload::RandomRead:
+            return "random_read";
+        case Workload::RandomWrite:
+            return "random_write";
+        case Workload::SequentialRead:
+            return "sequential_read";
+        case Workload::SequentialWrite:
+            return "sequential_write";
+    }
+    throw std::logic_error{"Unknown workload"};
+}
 
-struct LatencySummary {
-    double average;
-    double p50;
-    double p95;
-    double p99;
-    double maximum;
-};
-
-// Each repetition owns fresh disk files. Never truncate the existing correctness-test files.
-class TemporaryDisks {
+class BenchmarkDisks {
  public:
-    TemporaryDisks() {
-        const auto base = std::filesystem::temp_directory_path();
-        std::random_device random;
-        for (unsigned int attempt = 0; attempt < 100; ++attempt) {
-            const auto candidate = base / ("hw6-raid-performance-" + std::to_string(random()));
-            if (std::filesystem::create_directory(candidate)) {
-                m_directory = candidate;
-                return;
-            }
+    BenchmarkDisks()
+        : directory_{(std::filesystem::temp_directory_path() / "raid-bench-XXXXXX").string()} {
+        if (::mkdtemp(directory_.data()) == nullptr) {
+            throw std::system_error{errno, std::generic_category(),
+                                    "Cannot create benchmark directory"};
         }
-        throw std::runtime_error{"Could not create a unique performance-test directory"};
     }
 
-    TemporaryDisks(const TemporaryDisks&) = delete;
-    TemporaryDisks& operator=(const TemporaryDisks&) = delete;
+    BenchmarkDisks(const BenchmarkDisks&) = delete;
+    BenchmarkDisks& operator=(const BenchmarkDisks&) = delete;
 
-    ~TemporaryDisks() {
-        std::error_code ignored;
-        std::filesystem::remove_all(m_directory, ignored);
+    ~BenchmarkDisks() {
+        std::error_code error;
+        std::filesystem::remove_all(directory_, error);
     }
 
     std::vector<std::string> filenames() const {
-        std::vector<std::string> files;
-        files.reserve(NUM_DISKS);
+        std::vector<std::string> names;
         for (std::size_t disk = 0; disk < NUM_DISKS; ++disk) {
-            files.push_back((m_directory / ("disk-" + std::to_string(disk) + ".dat")).string());
+            names.push_back(
+                (std::filesystem::path{directory_} / ("disk-" + std::to_string(disk))).string());
         }
-        return files;
+        return names;
     }
 
  private:
-    std::filesystem::path m_directory;
+    std::string directory_;
 };
 
-std::vector<Operation> makeOperations(const Workload& workload,
-                                    const PerformanceTestConfig& config,
-                                    std::uint32_t seed) {
-    std::mt19937 random{seed};
-    std::uniform_int_distribution<std::uint64_t> blockDistribution{
-        0, static_cast<std::uint64_t>(config.workingSetBlocks - 1)};
-    const auto readCount = (config.operationsPerTest / 100) * workload.readPercent;
-    std::vector<Operation> operations;
-    operations.reserve(config.operationsPerTest);
-    for (std::size_t i = 0; i < config.operationsPerTest; ++i) {
-        // The sequential case alternates reads/writes while advancing one LBA at a time.
-        operations.push_back({0, workload.sequential ? i % 2 == 0 : i < readCount,
-                              static_cast<char>('A' + i % 26)});
+// Pre-allocate space for each disk (zeros) so we aren't extending file as we write
+// since RaidArray will truncate disk file when opened
+void size_disks(const std::vector<std::string>& filenames) {
+    static constexpr std::array<char, MIB> zeros{};
+    for (const auto& filename : filenames) {
+        // RaidArray creates and truncates the files before we size them.
+        std::fstream disk{filename, std::ios::binary | std::ios::in | std::ios::out};
+        for (std::size_t written = 0; written < DISK_SIZE;) {
+            const auto count =
+                std::min(zeros.size(), DISK_SIZE - written);  // Write in 1 MiB increments
+            if (!disk.write(zeros.data(), static_cast<std::streamsize>(count))) {
+                throw std::runtime_error{"Cannot initialize " + filename};
+            }
+            written += count;
+        }
+        disk.close();
+        if (!disk) {
+            throw std::runtime_error{"Cannot finish initializing " + filename};
+        }
     }
-    if (!workload.sequential) {
-        // Shuffle a fixed number of reads/writes instead of approximating the requested ratio.
-        std::shuffle(operations.begin(), operations.end(), random);
-    }
-    for (std::size_t i = 0; i < operations.size(); ++i) {
-        operations[i].block = workload.sequential
-                                  ? static_cast<std::uint64_t>(i % config.workingSetBlocks)
-                                  : blockDistribution(random);
-    }
-    return operations;
 }
 
-LatencySummary summarize(std::vector<double> samples) {
-    if (samples.empty()) {
-        throw std::logic_error{"A performance workload must contain both reads and writes"};
+// Create data payloads to write to RAID array
+// Payload consists of '~' characters and a number at the boundaries of blocks
+std::vector<char> make_payloads(std::size_t bytes, std::size_t block_bytes) {
+    std::vector<char> data(bytes, '~');
+    for (std::size_t offset = 0; offset < bytes; offset += block_bytes) {
+        // Write the request number as text, e.g. "1~~~", "2~~~", "3~~~".
+        // Unique numbers let verification detect a missed overwrite.
+        const std::size_t request_number = offset / block_bytes + 1;
+        const std::string marker = std::to_string(request_number);
+        for (std::size_t i = 0; i < marker.size(); ++i) {
+            data[offset + i] = marker[i];
+        }
     }
-    std::sort(samples.begin(), samples.end());
-    // Nearest-rank percentiles, with ranks numbered from one.
-    const auto percentile = [&](std::size_t percent) {
-        const auto rank = (samples.size() / 100) * percent +
-                          ((samples.size() % 100) * percent + 99) / 100;
-        return samples[rank - 1];
-    };
-    return {std::accumulate(samples.begin(), samples.end(), 0.0) /
-                static_cast<double>(samples.size()),
-            percentile(50), percentile(95), percentile(99), samples.back()};
+    return data;
 }
 
-void printLatency(std::ostream& output, const LatencySummary& summary) {
-    output << ',' << summary.average << ',' << summary.p50 << ',' << summary.p95 << ','
-           << summary.p99 << ',' << summary.maximum;
+// Generate the request-block indices to access
+// request_count: total number of requests in the trace.
+// working_blocks: number of request-sized blocks in the working set; repeat after each pass.
+// random: shuffle each pass when true; otherwise access blocks in ascending order.
+// repetition: benchmark repetition index, added to the seed for a reproducible trace.
+std::vector<std::size_t> make_block_access_list(std::size_t request_count,
+                                                std::size_t working_blocks, bool random,
+                                                std::uint32_t repetition) {
+    std::vector<std::size_t> block_list(request_count);
+    std::mt19937 generator{2026U + repetition};
+    for (std::size_t first = 0; first < request_count; first += working_blocks) {
+        //
+        auto pass =
+            std::span{block_list}.subspan(first, std::min(working_blocks, request_count - first));
+        std::iota(pass.begin(), pass.end(),
+                  std::size_t{0});  // Fill with sequential blocks to access
+        if (random) {
+            std::ranges::shuffle(pass, generator);
+        }
+    }
+    return block_list;
 }
 
-void runCase(std::ostream& output, RaidLevel level, const Workload& workload,
-             const PerformanceTestConfig& config, const std::vector<Operation>& operations) {
-    std::vector<double> readLatencies;
-    std::vector<double> writeLatencies;
-    if (config.repetitions > readLatencies.max_size() / operations.size()) {
-        throw std::length_error{"Too many performance-test samples"};
+double measure_reads(RaidArray& raid, std::size_t block_bytes, std::size_t working_bytes,
+                     const std::vector<std::size_t>& block_list) {
+    const auto expected = make_payloads(working_bytes, block_bytes);
+    const std::span expected_view{expected};  // Convert the payload to a span
+    // Write to disk first before measuring reads
+    for (std::size_t offset = 0; offset < working_bytes; offset += block_bytes) {
+        // RAID writes need a block number and one block of payload data expressed as bytes.
+        const auto block_number = offset / block_bytes;
+        const auto block_payload = expected_view.subspan(offset, block_bytes);
+        const auto payload_bytes = std::as_bytes(block_payload);
+        raid.write(block_number, payload_bytes);
     }
-    const auto sampleCount = operations.size() * config.repetitions;
-    readLatencies.reserve(sampleCount);
-    writeLatencies.reserve(sampleCount);
-    std::uint64_t readChecksum = 0;
-    double seconds = 0.0;
+    std::vector<char> results(block_list.size() * block_bytes);
 
-    for (std::size_t repetition = 0; repetition < config.repetitions; ++repetition) {
-        TemporaryDisks files;
-        // Construct after files so all streams close before the temporary directory is removed.
-        RaidArray raid{level, files.filenames()};
-        std::vector<char> expected(config.workingSetBlocks);
-        for (std::size_t block = 0; block < expected.size(); ++block) {
-            expected[block] = static_cast<char>('0' + block % 10);
-            raid.write(static_cast<std::uint64_t>(block), expected[block]);
-        }
-        // Untimed read pass ensures every logical block exists and warms the read path.
-        for (std::size_t block = 0; block < expected.size(); ++block) {
-            const auto data = raid.read(static_cast<std::uint64_t>(block));
-            if (!std::all_of(data.begin(), data.end(),
-                             [&](char value) { return value == expected[block]; })) {
-                throw std::runtime_error{"Performance-test initialization mismatch"};
-            }
-        }
+    const auto start = Clock::now();
+    for (std::size_t i = 0; i < block_list.size(); ++i) {
+        // Read the requested block and save it in request order for later verification.
+        const auto block_number = block_list[i];
+        const auto block = raid.read(block_number);
+        const auto result_offset = i * block_bytes;
+        auto* result_destination = results.data() + result_offset;
+        std::ranges::copy(block, result_destination);
+    }
+    const std::chrono::duration<double> elapsed = Clock::now() - start;
 
-        const auto start = Clock::now();
-        for (const auto& operation : operations) {
-            if (operation.read) {
-                const auto operationStart = Clock::now();
-                const auto data = raid.read(operation.block);
-                const auto operationEnd = Clock::now();
-                readLatencies.push_back(
-                    std::chrono::duration<double, std::micro>(operationEnd - operationStart).count());
-                // Sample validation/checksum happens outside the individual operation timer.
-                const auto value = expected[static_cast<std::size_t>(operation.block)];
-                if (data.front() != value || data.back() != value) {
-                    throw std::runtime_error{"Performance-test read mismatch"};
-                }
-                readChecksum += static_cast<unsigned char>(data.front());
-            } else {
-                const auto operationStart = Clock::now();
-                raid.write(operation.block, operation.value);
-                const auto operationEnd = Clock::now();
-                writeLatencies.push_back(
-                    std::chrono::duration<double, std::micro>(operationEnd - operationStart).count());
-                expected[static_cast<std::size_t>(operation.block)] = operation.value;
-            }
-        }
-        const double runSeconds = std::chrono::duration<double>(Clock::now() - start).count();
-        if (runSeconds <= 0.0) {
-            throw std::runtime_error{"Performance-test duration was below clock resolution"};
-        }
-        seconds += runSeconds;
-
-        // Validate every byte of the final logical data without including this pass in the metrics.
-        for (std::size_t block = 0; block < expected.size(); ++block) {
-            const auto data = raid.read(static_cast<std::uint64_t>(block));
-            if (!std::all_of(data.begin(), data.end(),
-                             [&](char value) { return value == expected[block]; })) {
-                throw std::runtime_error{"Performance-test final data mismatch"};
-            }
+    for (std::size_t i = 0; i < block_list.size(); ++i) {
+        // Match each saved read with the expected payload for its requested block.
+        const auto block_number = block_list[i];
+        const auto result_offset = i * block_bytes;
+        const auto expected_offset = block_number * block_bytes;
+        const auto* actual_payload = results.data() + result_offset;
+        const auto* expected_payload = expected.data() + expected_offset;
+        const bool payloads_match = std::memcmp(actual_payload, expected_payload, block_bytes) == 0;
+        if (!payloads_match) {
+            throw std::runtime_error{"Read mismatch at logical request block " +
+                                     std::to_string(block_number)};
         }
     }
+    return elapsed.count();
+}
 
-    std::vector<double> allLatencies = readLatencies;
-    allLatencies.insert(allLatencies.end(), writeLatencies.begin(), writeLatencies.end());
-    const double count = static_cast<double>(allLatencies.size());
-    constexpr double bytesPerMiB = 1024.0 * 1024.0;
-    output << "RAID" << static_cast<int>(level) << ',' << workload.name << ','
-           << readLatencies.size() << ',' << writeLatencies.size() << ',' << seconds << ','
-           << count / seconds << ',' << count * static_cast<double>(BLOCK_SIZE) / bytesPerMiB / seconds;
-    printLatency(output, summarize(allLatencies));
-    printLatency(output, summarize(readLatencies));
-    printLatency(output, summarize(writeLatencies));
-    output << ',' << readChecksum << '\n';
+double measure_writes(RaidArray& raid, std::size_t block_bytes, std::size_t working_bytes,
+                      const std::vector<std::size_t>& block_list) {
+    const auto payloads = make_payloads(block_list.size() * block_bytes, block_bytes);
+    const std::span payload_view{
+        payloads};  // Need to convert to span to get bytes to write to array
+
+    const auto start = Clock::now();
+    for (std::size_t i = 0; i < block_list.size(); ++i) {
+        raid.write(block_list[i],
+                   std::as_bytes(payload_view.subspan(i * block_bytes, block_bytes)));
+    }
+    const std::chrono::duration<double> elapsed = Clock::now() - start;
+
+    std::vector<std::size_t> last_write(working_bytes / block_bytes);
+    for (std::size_t i = 0; i < block_list.size(); ++i) {
+        last_write[block_list[i]] = i;
+    }
+    for (std::size_t address = 0; address < last_write.size(); ++address) {
+        const auto actual = raid.read(address);
+        const auto expected = payloads.data() + last_write[address] * block_bytes;
+        if (std::memcmp(actual.data(), expected, block_bytes) != 0) {
+            throw std::runtime_error{"Write mismatch at logical request block " +
+                                     std::to_string(address)};
+        }
+    }
+    return elapsed.count();
+}
+
+void run_test(RaidLevel level, Workload workload, std::size_t block_bytes, std::size_t volume_mib) {
+    const bool random = workload == Workload::RandomRead || workload == Workload::RandomWrite;
+    const bool read = workload == Workload::RandomRead || workload == Workload::SequentialRead;
+    const auto volume_bytes = volume_mib * MIB;
+
+    // Underlying disks are still 100MiB, we just want to limit ourselves to a subset of that for testing
+    const auto working_bytes = std::min(volume_bytes, DISK_SIZE);  // Clamp volume size to disk size
+    const auto request_count = volume_bytes / block_bytes;
+    double total_seconds = 0.0;
+    double total_throughput = 0.0;
+
+    for (std::uint32_t repetition = 0; repetition < REPETITIONS; ++repetition) {
+        const auto block_list =
+            make_block_access_list(request_count, working_bytes / block_bytes, random, repetition);
+        const BenchmarkDisks disks;
+        const auto filenames = disks.filenames();
+        RaidArray raid{level, filenames, block_bytes};
+        size_disks(filenames);
+        const auto seconds = read ? measure_reads(raid, block_bytes, working_bytes, block_list)
+                                  : measure_writes(raid, block_bytes, working_bytes, block_list);
+        total_seconds += seconds;
+        total_throughput += static_cast<double>(volume_mib) / seconds;
+    }
+
+    const auto avg_seconds = total_seconds / REPETITIONS;
+    std::cout << "RAID" << static_cast<int>(level) << ',' << workload_name(workload) << ','
+              << block_bytes << ',' << volume_mib << ',' << REPETITIONS << ',' << total_seconds
+              << ',' << avg_seconds << ','
+              << avg_seconds * 1'000'000.0 / static_cast<double>(request_count) << ','
+              << total_throughput / REPETITIONS << '\n';
 }
 
 }  // namespace
 
-void runPerformanceTests(std::ostream& output, const PerformanceTestConfig& config) {
-    if (config.workingSetBlocks == 0 || config.workingSetBlocks > DISK_SIZE / BLOCK_SIZE) {
-        throw std::invalid_argument{"workingSetBlocks must fit within RAID1's logical capacity"};
-    }
-    if (config.operationsPerTest == 0 || config.operationsPerTest % 100 != 0) {
-        throw std::invalid_argument{"operationsPerTest must be a positive multiple of 100"};
-    }
-    if (config.repetitions == 0) {
-        throw std::invalid_argument{"repetitions must be positive"};
-    }
-
+int main() {
     constexpr std::array levels{RaidLevel::RAID0, RaidLevel::RAID1, RaidLevel::RAID4,
                                 RaidLevel::RAID5};
-    constexpr std::array workloads{Workload{"mixed_25r_75w", 25, false},
-                                   Workload{"mixed_75r_25w", 75, false},
-                                   Workload{"sequential_50r_50w", 50, true},
-                                   Workload{"random_50r_50w", 50, false}};
-    // Generate once so every RAID level receives exactly the same trace per workload.
-    std::array<std::vector<Operation>, workloads.size()> traces;
-    for (std::size_t i = 0; i < workloads.size(); ++i) {
-        traces[i] = makeOperations(workloads[i], config, config.seed + static_cast<std::uint32_t>(i));
-    }
+    constexpr std::array workloads{Workload::RandomRead, Workload::RandomWrite,
+                                   Workload::SequentialRead, Workload::SequentialWrite};
+    constexpr std::array<std::size_t, 3> block_sizes{512, 1024, 4096};
+    constexpr std::array<std::size_t, 3> volumes_mib{25, 50, 100}; // How many MiB to test with
+    std::cout
+        << std::fixed << std::setprecision(6)
+        << "raid,workload,block_bytes,volume_mib,repetitions,total_io_seconds,avg_run_seconds,"
+           "avg_block_us,throughput_avg_mib_per_s\n";
 
-    const auto originalFlags = output.flags();
-    const auto originalPrecision = output.precision();
-    output << std::fixed << std::setprecision(6)
-           << "\n# RAID performance: " << config.repetitions << " repetitions/case, "
-           << config.operationsPerTest << " operations/repetition, "
-           << config.workingSetBlocks << " logical blocks, " << BLOCK_SIZE << " bytes/block, seed="
-           << config.seed << '\n'
-           << "# Single-threaded buffered API I/O; warm cache; no fsync/durability measurement.\n"
-           << "# Counts, elapsed time, and checksum are totals; latency samples are pooled "
-              "across repetitions.\n"
-           << "# Setup, warm-up, final validation, and cleanup excluded; throughput includes "
-              "timing and lightweight validation overhead.\n"
-           << "raid,workload,reads,writes,elapsed_s,iops,logical_mib_per_s,"
-              "latency_avg_us,latency_p50_us,latency_p95_us,latency_p99_us,latency_max_us,"
-              "read_avg_us,read_p50_us,read_p95_us,read_p99_us,read_max_us,"
-              "write_avg_us,write_p50_us,write_p95_us,write_p99_us,write_max_us,read_checksum\n";
+    // Run test scenarios
     try {
         for (const auto level : levels) {
-            for (std::size_t i = 0; i < workloads.size(); ++i) {
-                try {
-                    runCase(output, level, workloads[i], config, traces[i]);
-                } catch (const std::exception& error) {
-                    throw std::runtime_error{"RAID" + std::to_string(static_cast<int>(level)) +
-                                             " " + workloads[i].name + ": " + error.what()};
+            for (const auto workload : workloads) {
+                for (const auto block_bytes : block_sizes) {
+                    for (const auto volume_mib : volumes_mib) {
+                        run_test(level, workload, block_bytes, volume_mib);
+                    }
                 }
             }
         }
-    } catch (...) {
-        output.flags(originalFlags);
-        output.precision(originalPrecision);
-        throw;
+    } catch (const std::exception& error) {
+        std::cerr << "Benchmark failed: " << error.what() << '\n';
+        return 1;
     }
-    output.flags(originalFlags);
-    output.precision(originalPrecision);
 }

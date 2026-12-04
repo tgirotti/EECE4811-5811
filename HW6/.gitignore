@@ -1,3 +1,7 @@
 main
 main-debug
+benchmark
+*.dat
+__pycache__/
+.venv/
 gdb.txt
