@@ -257,15 +257,7 @@ def create_plots(results: Results, output_dir: Path, image_format: str) -> None:
                 handles, level_labels, loc="upper center", bbox_to_anchor=(0.5, 0.95),
                 ncol=len(RAID_LEVELS),
             )
-            figure.text(
-                0.5,
-                0.02,
-                "RAID block size matches the benchmark request size. "
-                "200 MiB runs make two passes over 100 MiB.",
-                ha="center",
-                fontsize=9,
-                color="#555555",
-            )
+           
             figure.tight_layout(rect=(0, 0.05, 1, 0.90))
             figure.savefig(output_dir / f"{metric.column}.{image_format}", dpi=160)
         finally:
